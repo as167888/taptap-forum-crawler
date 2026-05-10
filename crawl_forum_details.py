@@ -1,15 +1,13 @@
 import requests
-from bs4 import BeautifulSoup
 import pandas as pd
 from datetime import datetime
+import json
 import os
 import time
-import json
 import re
 
-from db import init_db, get_pending_forums, update_forum_detail, get_all_forums, get_stats
+from db import init_db, get_all_forums
 
-BASE_URL = "https://www.taptap.cn"
 EXPORT_DIR = "./export/final"
 
 HEADERS = {
@@ -27,16 +25,6 @@ def fetch_page(url: str) -> str | None:
     except requests.RequestException as e:
         print(f"    [ERROR] 请求失败: {e}")
         return None
-
-
-def extract_group_info_link(html: str) -> str | None:
-    soup = BeautifulSoup(html, "html.parser")
-    a_tag = soup.select_one("a.info-stat")
-    if a_tag:
-        href = a_tag.get("href", "").strip()
-        if href:
-            return f"{BASE_URL}{href}"
-    return None
 
 
 def resolve_nuxt_payload(data: list) -> dict:
@@ -80,44 +68,34 @@ def find_first_stat(obj) -> dict | None:
 
 
 def run():
+    """阶段二：从数据库读取论坛详情页 → 抓取关注量和发帖量 → 导出 Excel"""
     init_db()
 
-    forums = get_pending_forums()
-    if not forums:
-        total, done = get_stats()
-        print(f"所有论坛已处理完毕 ({done}/{total})")
-        return
+    forums = get_all_forums()
+    total_forums = len(forums)
+    print(f"从数据库读取 {total_forums} 个论坛\n")
 
-    total, done = get_stats()
-    print(f"数据库: {done}/{total} 已处理，{len(forums)} 个待抓取\n")
-
+    crawled_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    results = []
     for i, forum in enumerate(forums):
-        fid = forum["id"]
+        forum_id = forum["id"]
         name = forum["name"]
+        group_url = forum["group_url"]
         topic_url = forum["topic_url"]
-        print(f"[{i+1:04d}/{len(forums)}] {name}")
-        print(f"    话题页: {topic_url}")
 
-        # Step 1: 打开话题页，提取论坛详情页链接
-        html = fetch_page(topic_url)
-        if html is None:
-            print("    跳过（话题页请求失败）")
-            continue
+        print(f"[{i+1:04d}/{total_forums}] {name}")
 
-        group_url = extract_group_info_link(html)
-        if group_url is None:
-            print("    跳过（未找到详情页链接）")
+        if not group_url:
+            print("    跳过（无详情页地址）")
             continue
         print(f"    详情页: {group_url}")
 
-        # Step 2: 打开论坛详情页，提取关注量和发帖量
-        time.sleep(1.5)
-        detail_html = fetch_page(group_url)
-        if detail_html is None:
+        html = fetch_page(group_url)
+        if html is None:
             print("    跳过（详情页请求失败）")
             continue
 
-        nuxt_data = extract_nuxt_data(detail_html)
+        nuxt_data = extract_nuxt_data(html)
         if nuxt_data is None:
             print("    跳过（未找到 __NUXT_DATA__）")
             continue
@@ -132,32 +110,40 @@ def run():
         posts = stat.get("topic_count", 0)
         print(f"    关注量: {followers}, 发帖量: {posts}")
 
-        # 写入数据库
-        update_forum_detail(fid, group_url, followers, posts)
+        results.append({
+            "name": name,
+            "topic_url": topic_url,
+            "group_url": group_url,
+            "followers": followers,
+            "posts": posts,
+        })
 
-        if i < len(forums) - 1:
+        if i < total_forums - 1:
             time.sleep(2)
 
-    # 导出完整结果到 Excel
-    all_data = get_all_forums()
-    os.makedirs(EXPORT_DIR, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{timestamp}_taptap_forum_details.xlsx"
-    filepath = os.path.join(EXPORT_DIR, filename)
+    print(f"\n成功抓取 {len(results)}/{total_forums} 个论坛")
 
-    df_out = pd.DataFrame(all_data)
-    df_out = df_out.rename(
-        columns={
-            "name": "论坛名称",
-            "topic_url": "话题链接",
-            "group_url": "详情页链接",
-            "followers": "关注量",
-            "posts": "发帖量",
-        }
-    )
-    df_out = df_out[["论坛名称", "详情页链接", "关注量", "发帖量"]]
-    df_out.to_excel(filepath, index=False, engine="openpyxl")
-    print(f"\n已导出到: {filepath}")
+    # 导出到 Excel
+    if results:
+        os.makedirs(EXPORT_DIR, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"{timestamp}_taptap_forum_details.xlsx"
+        filepath = os.path.join(EXPORT_DIR, filename)
+
+        df_out = pd.DataFrame(results)
+        df_out.insert(0, "爬取时间", crawled_at)
+        df_out = df_out.rename(
+            columns={
+                "name": "论坛名称",
+                "topic_url": "话题链接",
+                "group_url": "详情页链接",
+                "followers": "关注量",
+                "posts": "发帖量",
+            }
+        )
+        df_out = df_out[["论坛名称", "详情页链接", "关注量", "发帖量", "爬取时间"]]
+        df_out.to_excel(filepath, index=False, engine="openpyxl")
+        print(f"已导出到: {filepath}")
 
 
 if __name__ == "__main__":

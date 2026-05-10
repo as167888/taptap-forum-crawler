@@ -4,3 +4,4 @@ __pycache__/
 export/
 .env
 .DS_Store
+forum_list_cache.json
